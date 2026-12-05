@@ -1,13 +1,25 @@
 #!/bin/bash
-# 构建「听记」.app；加 --install 装到 /Applications，并用 launchd 开机自启
-# 默认临时签名（ad-hoc）：每次重装后 macOS 可能会重新问一次麦克风权限。
-# 有 Apple Development 证书的话：TINGJI_SIGN_IDENTITY="Apple Development" ./build.sh --install，签名身份固定，权限就不会丢
+# 构建「听记」.app；加 --install 装到 /Applications 并用 launchd 开机自启
+# 默认使用听记专用签名钥匙串里的自签名证书「tingji local signing」（首次运行 ./make-signing-cert.sh 自动创建）：
+# 系统按「App 标识 + 证书」识别听记，后续改代码重装不会丢麦克风与蓝牙权限，也不会弹钥匙串密码框。
+# 临时签名构建：TINGJI_SIGN_IDENTITY=- ./build.sh；或指定已有证书：TINGJI_SIGN_IDENTITY="Apple Development" ./build.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="听记"
 APP="$ROOT/build/${APP_NAME}.app"
-IDENTITY="${TINGJI_SIGN_IDENTITY:--}"
 LABEL="com.biancuihuo.tingji.recorder"
+SIGN_DIR="${TINGJI_HOME:-$HOME/Library/Application Support/Tingji}/signing"
+KC="$SIGN_DIR/tingji-signing.keychain-db"
+
+if [ -n "${TINGJI_SIGN_IDENTITY:-}" ]; then
+  IDENTITY="$TINGJI_SIGN_IDENTITY"; KC=""
+elif [ -f "$KC" ] && [ -f "$SIGN_DIR/keychain-password" ]; then
+  security unlock-keychain -p "$(cat "$SIGN_DIR/keychain-password")" "$KC"
+  IDENTITY=$(security find-identity -p codesigning "$KC" | awk '/"tingji local signing"/ {print $2; exit}')
+  [ -n "$IDENTITY" ] || { echo "专用钥匙串里没有「tingji local signing」，先跑 ./make-signing-cert.sh"; exit 1; }
+else
+  echo "没有听记专用签名钥匙串，先跑 ./make-signing-cert.sh（或临时签名：TINGJI_SIGN_IDENTITY=- ./build.sh）"; exit 1
+fi
 
 swift build -c release --package-path "$ROOT"
 
@@ -15,13 +27,15 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/.build/release/Tingji" "$APP/Contents/MacOS/Tingji"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
-# 不开 hardened runtime：开了就得另加麦克风 entitlement。钥匙串弹窗卡住时 20 秒后退回 ad-hoc
+
 if [ "$IDENTITY" = "-" ]; then
   codesign --force --sign - "$APP"
+elif [ -n "$KC" ]; then
+  perl -e "alarm 20; exec @ARGV" codesign --force --sign "$IDENTITY" --keychain "$KC" "$APP" || { echo "签名失败，未安装"; exit 1; }
 else
-  perl -e "alarm 20; exec @ARGV" codesign --force --sign "$IDENTITY" "$APP" 2>/dev/null || codesign --force --sign - "$APP"
+  perl -e "alarm 20; exec @ARGV" codesign --force --sign "$IDENTITY" "$APP" || { echo "签名失败，未安装"; exit 1; }
 fi
-codesign -dv "$APP" 2>&1 | grep -E "Authority|Signature" | head -2
+codesign -dr - "$APP" 2>&1 | tail -1
 echo "已构建：$APP"
 
 if [ "${1:-}" = "--install" ]; then
@@ -34,5 +48,5 @@ if [ "${1:-}" = "--install" ]; then
   mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
   sed -e "s#__HOME__#$HOME#g" "$ROOT/../launchd/$LABEL.plist.in" > "$PLIST"
   launchctl bootstrap "gui/$(id -u)" "$PLIST"
-  echo "已安装并启动：/Applications/${APP_NAME}.app（菜单栏里的波形图标）"
+  echo "已安装并启动：/Applications/${APP_NAME}.app（菜单栏波形图标）"
 fi

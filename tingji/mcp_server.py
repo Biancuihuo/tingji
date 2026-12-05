@@ -53,6 +53,11 @@ def _note(r):
             "answer": r["answer"] or None, "due": r["due"] or None, "status": r["status"]}
 
 
+def _who(s):
+    """说话人，后面注明来源：通话对方的声音、录音豆录的"""
+    return s["speaker"] + {"system": "（通话）", "bean": "（豆子）"}.get(s["source"], "")
+
+
 def _progress(con):
     pu = kv_get(con, "processed_until")
     return {"processed_until": _t(pu) if pu else None,
@@ -91,7 +96,7 @@ def get_record(record_id: str, include_transcript: bool = True) -> str:
         e = _event(r)
         e["marks"] = [_t(m["ts"]) for m in con.execute("SELECT ts FROM marks WHERE event_id=?", (r["id"],))]
         if include_transcript:
-            e["transcript"] = [f"{_t(s['start_ms'])[11:]} {s['speaker']}{'（通话）' if s['source'] == 'system' else ''}：{s['text']}"
+            e["transcript"] = [f"{_t(s['start_ms'])[11:]} {_who(s)}：{s['text']}"
                                for s in con.execute("SELECT * FROM sentences WHERE event_id=? ORDER BY start_ms", (r["id"],))]
         return json.dumps(e, ensure_ascii=False)
     if rid.startswith("N"):
@@ -105,7 +110,8 @@ def get_record(record_id: str, include_transcript: bool = True) -> str:
 @mcp.tool()
 def get_transcript(start: str, end: str = "", source: str = "all", speaker: str = "") -> str:
     """逐句原文（语音转写的原话，带时间和说话人），不管有没有整理成事件。
-    start/end 同 list_records；source：all / mic（现场）/ system（通话对方）/ memo（导入的备忘录）；speaker：只看某人，如「我」「对方」。最多返回 1500 句。"""
+    start/end 同 list_records；source：all / mic（电脑麦克风）/ bean（录音豆，本人戴着出门录的，回到电脑旁才同步进来）/ system（通话对方）/ memo（导入的备忘录）；
+    speaker：只看某人，如「我」「对方」。最多返回 1500 句。电脑麦克风和豆子同时录到的同一句只留豆子那份。"""
     con = ro()
     a = _ms(start)
     b = _ms(end, end=True) if end else (_ms(start, end=True) if " " not in start else a + 3600_000)
@@ -118,7 +124,7 @@ def get_transcript(start: str, end: str = "", source: str = "all", speaker: str 
         q += " AND speaker=?"
         args.append(speaker)
     rows = con.execute(q + " ORDER BY start_ms LIMIT 1500", args).fetchall()
-    lines = [f"{_t(s['start_ms'])} {s['speaker']}{'（通话）' if s['source'] == 'system' else ''}：{s['text']}"
+    lines = [f"{_t(s['start_ms'])} {_who(s)}：{s['text']}"
              + (f"  〔E{s['event_id']}〕" if s["event_id"] else "") for s in rows]
     return json.dumps({"count": len(lines), **_progress(con), "lines": lines}, ensure_ascii=False)
 
@@ -219,13 +225,21 @@ def memories(query: str = "", limit: int = 50) -> str:
 
 @mcp.tool()
 def recorder_status() -> str:
-    """录音器现在在不在录、录哪个麦克风、哪些通话软件、整理到几点了。"""
+    """录音器现在在不在录、录哪个麦克风、整理到几点了；录音豆连没连上、还有几条录音没同步过来（没同步的那段时间记录不全）。"""
+    from .bean import describe
     from .config import STATUS
     con = ro()
     st = json.loads(STATUS.read_text()) if STATUS.exists() else None
+    out = {"recorder": st}
     if st:
         st["age_seconds"] = round((now_ms() - st["ts"]) / 1000)
-    return json.dumps({"recorder": st, **_progress(con)}, ensure_ascii=False)
+        if st.get("bean"):
+            out["bean"] = describe(st["bean"])
+            from .config import BEAN_SPOOL
+            bad = len(list((BEAN_SPOOL / "bad").glob("*.ogg"))) if (BEAN_SPOOL / "bad").exists() else 0
+            if bad:
+                out["bean"] += f"；另有 {bad} 条录音豆的录音没进时间线（导入失败或录的时候豆子的钟不对），放在 spool/bean/bad/（原件，没删），要人看"
+    return json.dumps({**out, **_progress(con)}, ensure_ascii=False)
 
 
 def main():

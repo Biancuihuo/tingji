@@ -7,12 +7,12 @@ import requests
 from .config import secret
 
 S = requests.Session()
-S.trust_env = False  # 不走系统代理：百炼在国内，直连最稳
+S.trust_env = False  # 见 docs/INFRA.md：不走系统代理
 BASE = "https://dashscope.aliyuncs.com/api/v1"
 
 
 def _req(method, url, **kw):
-    """百炼偶尔断开空闲连接（实测一下午 8 次 RemoteDisconnected / 读超时）：马上换新连接再试两次"""
+    """百炼偶尔断开空闲连接（10-25 一下午 8 次 RemoteDisconnected / 读超时）：马上换新连接再试两次"""
     for i in range(3):
         try:
             return S.request(method, url, **kw)

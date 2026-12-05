@@ -71,7 +71,10 @@ if [ $ONLY_PY = 1 ]; then
   exit 0
 fi
 
-say "5/6 录音器 App"
+say "5/6 录音器 App（含专用本地签名证书，重装不丢麦克风/蓝牙权限）"
+if [ -z "${TINGJI_SIGN_IDENTITY:-}" ] && [ ! -f "$DATA/signing/tingji-signing.keychain-db" ]; then
+  "$REPO/app/make-signing-cert.sh"
+fi
 "$REPO/app/build.sh" --install
 
 say "6/6 后台处理和时间线网页"

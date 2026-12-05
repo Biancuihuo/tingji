@@ -1,22 +1,37 @@
-# 听记
+# 听记（Tingji）
 
-在 Mac 上全天听你说话的小工具。没人说话的时候什么都不留；有人说话就转成逐句原文，按事情整理成摘要、待办和项目。Claude Code 这类 Agent 可以通过 MCP 直接读这些记录。
+![听记封面](docs/images/00-cover.png)
 
-思路来自 OPPO 的「心力球」：挂在身上全天录音，自动按事情整理。听记把这套做法搬到了电脑上：不用另买设备，数据都在自己电脑上，原话全部保留，还能接给自己的 Agent。
+在 Mac 上从零复刻的本地版「心力球」：全天听你说话、没人说话什么都不留，有人说话就转成带毫秒时间戳的逐句原文，自动整理成事件、跨天项目、每日总结和每周觉察，通过本地只读 **MCP** 直接喂给 **Claude Code / Codex** 等本地 Agent。
 
-![今日时间线](docs/images/day.png)
+数据、音频、原文与 SQLite 数据库 **100% 留在你自己的 Mac**，不走第三方云盘或飞书，同时支持接入 **soundcore Work 录音豆** 实现室内桌面麦 + 出门录音豆双源融合。
+
+![听记本地四层闭环架构](docs/images/01-architecture.png)
+
+---
+
+## v0.2 更新亮点（连续实跑 42 天后）
+
+- **soundcore Work 录音豆双源接入**：集成开源 [OpenBean](https://github.com/imraywang/openbean) 的纯 Swift 驱动 `OpenBeanKit`（只走蓝牙，不抢占 Mac Wi-Fi），回家自动连上、对时、2–3 倍速回传解密，过 **4 道完整帧校验** 才安全删除豆内旧件，并靠「前后 3 秒 + 50% 双字重合」与电脑麦自动去重。
+- **独立签名钥匙串（防重装丢权限）**：新增 `app/make-signing-cert.sh`，给听记建独立专用签名钥匙串并移出默认搜索列表，从此每次改代码重装不再丢麦克风/蓝牙权限，也不弹钥匙串密码框。
+- **默认放声音照录 + 外放归类**：去掉了容易误停漏话的“放声音自动暂停”默认逻辑，改由大模型在切事件时将视频/音乐自动标为「媒体外放」并打最低重要度，不再漏录正常说话或 Mac 接听的 iPhone 电话。
+- **双源多向量声纹认人**：单人声纹支持最多存 12 个样本向量（比对取最高分），补采录音豆短句样本后可把跨麦克风短句识别分从 0.42 拉回 0.69。
+- **MCP 防幻觉水位线 + 录音豆待同步提示**：`list_records` / `get_transcript` / `recorder_status` 返回 `processed_until` 水位线，`recorder_status` 同步汇报录音豆未同步条数，防止 Agent 把“还在转写/还没回传”误判成“没聊过”。
+- **长对话稳定性补丁**：DeepSeek 推理耗尽 16k 输出截断时自动关思考重试；SQLite 进程内共享单只读连接 + WAL 模式；长音频走 `ffmpeg` + `numpy memmap` 流式进 VAD。
+
+---
 
 ## 它会做什么
 
-- **全天听，没人说话不留**：麦克风每分钟交一片，本机做人声检测（Silero VAD），没人说话的分片直接删掉。
-- **逐句原文**：有人声的部分送去转写（阿里云百炼 Fun-ASR），同时分说话人；本机声纹模型（3D-Speaker CAM++）认出哪句是你说的，标成「我」，其余的标「其他人」。
-- **按事情切**：两段话隔开 5 分钟以上一定分开，同一段里再按话题切成一件件事。每件事有分类、标题、摘要、要点、待办、决定、值得记住的事和重要度，零碎小事只留一行。
-- **项目**：同一件事聊了好几天，会自动串成一条线，写明现在到哪一步、有什么风险、下次该追问什么、谁答应过什么。
-- **每日总结**：每天 23:30 以后，按上午、下午、晚上写一份当天的总结。
-- **觉察**：每周日晚上，只看「我」说过的话，找出两三个沟通和做事上的习惯，每条带原话依据和下次可以怎么做。
-- **电脑放声音时自动暂停**：每秒看一次哪个程序在出声。抖音、浏览器、播放器在放视频，就先停麦克风，声音停 2 秒后接着录。微信、企业微信、飞书、腾讯会议、钉钉、Zoom、FaceTime 通话，以及闪电说、Typeless 这类语音输入出声，不会暂停。
-- **时间线网页**：浏览器打开 http://127.0.0.1:7788/ ，有今日、项目、觉察、搜索四页。点开一件事能看逐句原文，点某一句就从那里开始播放录音。网页只对本机开放。
-- **导入 iPhone 语音备忘录**：手机上录的备忘录通过 iCloud 同步到 Mac 后，一条命令导进来，和电脑上录的放在一起整理。
+![双端采集、语音过滤与本地声纹认人链路](docs/images/04-dual-capture.png)
+
+- **全天听，没人说话不留**：原生 Swift 菜单栏 App 每分钟切一片 16 kHz / 32 kbps AAC，本机跑 Silero VAD，没人说话的分片直接删掉。
+- **精准转写 + 声纹只分「我」和「其他人」**：有效人声传到阿里云百炼临时存储（48 小时自动销毁），用 Fun-ASR（¥0.79/小时）做精准断句和说话人分离；本机跑 3D-Speaker CAM++ 中文声纹识别哪句是你说的。
+- **四层自动沉淀**：实时全时记事件 → 跨天项目档案 → 每晚 23:30 每日总结 → 每周日 23:45 每周觉察。
+- **本地只读时间线网页**：浏览器打开 `http://127.0.0.1:7788/`（仅监听本机），有今日、项目、觉察、搜索四页，点任意一句可从那一秒直接回听原声。
+- **导入 iPhone 语音备忘录**：支持把 iCloud 同步到 Mac 的语音备忘录一条命令导入同一条时间线。
+
+![今日时间线](docs/images/day.png)
 
 <table>
 <tr>
@@ -29,39 +44,50 @@
 </tr>
 </table>
 
-截图里的人和事都是编的示例，见下面的「先看效果」。
+> 上方界面截图里的人和事均为 `scripts/demo.py` 生成的演示数据。
 
-## 给 Agent 用：MCP
+---
 
-装好以后注册一个 MCP（见「安装」第 3 步），Agent 就能回答这类问题：
+## 给 Agent 用：11 个本地只读 MCP 工具
 
-- 「我昨天答应了谁什么？」
-- 「把上周聊定价的原话找出来。」
-- 「双十一投放那件事现在到哪一步了？下次见面该问什么？」
+![四层结构化记忆沉淀与只读 MCP 防幻觉设计](docs/images/05-memory-mcp.png)
+
+装好后注册一个 MCP（见「安装」第 3 步），Claude Code / Codex 就能直接查你的真实上下文：
 
 | 工具 | 做什么 |
 |---|---|
-| `list_records` | 一段时间里的全时记（自动切出来的事，E 开头）和随口记（N 开头） |
-| `get_record` | 按编号取一件事的全部字段，可带逐句原文；P 开头是项目 |
-| `get_transcript` | 逐句原文，带时间和说话人，不管有没有整理成事件 |
-| `search` | 在原话、事件摘要、随口记里搜关键词 |
-| `todos` | 最近几天冒出来的待办和承诺 |
-| `list_projects` / `get_project` | 项目列表；一个项目的现状、风险、该追问的问题、承诺和时间线 |
-| `day_summary` | 某一天的总结 |
-| `insights` | 每周的觉察 |
-| `memories` | 从各件事里抽出来值得长期记住的事实，带出处 |
-| `recorder_status` | 现在在不在录、整理到几点了 |
+| `list_records` | 查一段时间内的全时记事件（`E` 开头）与随口记（`N` 开头），附 `processed_until` 水位线与未归事件句数 |
+| `get_record` | 按编号取单件事全部字段，可带逐句原文；`P` 开头为项目 |
+| `get_transcript` | 拉逐句原文（含毫秒时间戳和说话人），附 `processed_until` 水位线 |
+| `search` | 基于 SQLite FTS5 在原话、摘要和随口记里全文搜索 |
+| `todos` | 查最近几天口头冒出来的待办与承诺 |
+| `list_projects` / `get_project` | 跨天项目列表与单项目现状、风险、待追问问题、承诺和时间线 |
+| `day_summary` | 查某一天的早/中/晚每日总结 |
+| `insights` | 查每周深度觉察与原话依据 |
+| `memories` | 查从各件事中提炼的长期记忆事实（带出处） |
+| `recorder_status` | 查录音器状态、处理水位线 `processed_until` 及录音豆连接/待同步条数 |
 
-还没处理完的时间段，结果里会写明「整理到几点」，Agent 不会把「还在转写」当成「没有记录」。
+---
+
+## 42 天实跑账单与踩坑复盘
+
+![连续实跑 42 天真实数据与成本账单](docs/images/02-42days-ledger.png)
+
+- 42 天沉淀 **48.2 小时** 有效人声（其中 47.97 小时来自 Mac 桌面麦连续长跑，录音豆已完成全链路联调验收）、4.1 万句带毫秒时间戳原话、4,814 条结构化事件、26 个跨天项目档案、40 份每日总结、21 条每周觉察。
+- 全部静音都在本地 VAD 剔掉，42 天 Fun-ASR 云端转写总费 **约 ¥38（日均不到 ¥1）**，全程不消耗 Claude 额度。
+
+![跑满 42 天踩出的 6 个硬核工程坑与解法](docs/images/03-pitfalls.png)
+
+---
 
 ## 安装
 
-需要：
+环境要求：
 
 - macOS 15 或更高
-- 一个麦克风：MacBook、iMac 自带；Mac mini、Mac Studio 要接外置麦克风或耳机
-- Homebrew 装的 ffmpeg、Python 3.11 或更高、Xcode 命令行工具（用来编译菜单栏的录音开关）
-- 两个 API key：[阿里云百炼](https://bailian.console.aliyun.com/)（Fun-ASR 转写）和 [DeepSeek](https://platform.deepseek.com/)（整理）
+- 麦克风（MacBook / iMac 自带；Mac mini / Studio 接外置麦）；如需户外补充，可选配 **soundcore Work 录音豆（固件 04.82，请勿随意在官方 App 升级固件）**
+- Homebrew 安装的 `ffmpeg`、`python@3.13`（Python 3.11+）、Xcode 命令行工具
+- 两个 API Key：[阿里云百炼](https://bailian.console.aliyun.com/)（Fun-ASR 转写）和 [DeepSeek](https://platform.deepseek.com/)（结构化整理）
 
 ```bash
 brew install ffmpeg python@3.13
@@ -71,125 +97,76 @@ cd tingji
 ./install.sh
 ```
 
-`install.sh` 会依次：建 Python 环境（仓库里的 `.venv`）、下载两个模型（约 28 MB）、问你两个 API key（存成权限 600 的 `secrets.json`）、编译并安装菜单栏录音开关、用 launchd 启动后台处理和时间线网页。三样都开机自启。
+`install.sh` 会自动完成：创建 `.venv`、下载本地 VAD 与中文声纹模型（约 28 MB）、保存权限 `600` 的 `secrets.json`、创建专用本地代码签名钥匙串并编译安装菜单栏 App、用 `launchd` 启动后台 Worker 和时间线网页。
 
-装完以后：
+装完以后三步上手：
 
-**1. 允许麦克风。** 菜单栏出现波形图标就是在录。第一次会弹出麦克风权限，点「允许」。
+**1. 允许麦克风（与可选蓝牙权限）。** 菜单栏出现波形图标即正在录音。
 
-**2. 让它认出你。** 对着电脑一个人说 30 秒左右的话，等一两分钟，然后：
+**2. 注册你的声纹。** 对着电脑一个人说 30 秒左右，等一两分钟后执行：
 
 ```bash
 .venv/bin/tingji pieces                 # 找到刚才那段的编号
-.venv/bin/tingji enroll --piece 编号     # 记下你的声纹
-.venv/bin/tingji relabel                # 把已有的句子重新认一遍
+.venv/bin/tingji enroll --piece 编号     # 记下你的声纹（可多次补充，最多 12 个样本）
+.venv/bin/tingji relabel                # 把已有句子重新认一遍
 ```
 
-不注册声纹也能用，只是所有话都会标成「其他人」，也做不了觉察。离电脑远时说的话如果认不出来，可以再加几个样本，最多留 12 个。
-
-**3. 接到 Claude Code。**
+**3. 接入 Claude Code / Codex。**
 
 ```bash
 claude mcp add tingji -s user -- "$PWD/.venv/bin/tingji-mcp"
 ```
 
-新开一个会话就能用。其他支持 MCP 的客户端，命令填 `仓库路径/.venv/bin/tingji-mcp`。
+---
 
-## 先看效果
-
-不录音、不填 key，也能先看看时间线是什么样：
+## 先看效果（零录音、零 Key）
 
 ```bash
-./install.sh --python-only      # 问 key 时直接回车跳过
+./install.sh --python-only      # 问 Key 时直接回车跳过
 .venv/bin/python scripts/demo.py
 ```
 
-然后在浏览器打开 http://127.0.0.1:7799/ 。示例数据放在仓库里的 `demo-home/`，不碰真正的数据目录。
+浏览器打开 `http://127.0.0.1:7799/` 即可体验完整时间线网页，示例数据写在 `demo-home/`，不碰真实目录。
 
-## 日常用
+---
 
-**菜单栏**只有一个开关：开启或关闭录音、打开时间线、退出。图标是波形表示在录，喇叭表示电脑在放声音、暂停中，斜杠麦克风表示已关闭。
+## 日常命令与设置
 
-**命令行**（`.venv/bin/tingji`）：
+命令行入口 `.venv/bin/tingji`：
 
 | 命令 | 做什么 |
 |---|---|
-| `status` | 录音和后台在不在跑、整理到几点、今天记了什么 |
-| `events --day 2026-10-26` | 某天的全部事件 |
-| `pieces` | 最近录下的段，注册声纹时用来找编号 |
-| `enroll --piece N` / `enroll --file 录音` | 给「我」加一个声纹样本 |
-| `relabel` | 加了样本以后，把已有的句子重新认一遍 |
-| `flush` | 不等 5 分钟，马上把已经转写的话整理成事件 |
-| `redo --day D` | 删掉某天的事件重新整理（改了提示词以后用） |
-| `import-memos --dry-run` | 看看有多少条 iPhone 语音备忘录可以导入；去掉 `--dry-run` 才真导 |
-| `digest --day D` | 马上写某天的总结 |
-| `insights` | 马上做一次觉察 |
+| `status` | 查录音、后台、整理进度与录音豆同步状态 |
+| `events --day 2026-12-05` | 看某天全部结构化事件 |
+| `pieces` / `enroll --piece N` / `relabel` | 查看录音段、补充多向量声纹样本、重标说话人 |
+| `flush` / `redo --day D` | 立即触发整理 / 按新提示词重跑某天事件 |
+| `import-memos --dry-run` | 预览并导入 iPhone 语音备忘录 |
+| `digest --day D` / `insights` | 立即生成每日总结 / 每周觉察 |
 
-**设置**：在 `~/Library/Application Support/Tingji/settings.json` 里写要改的项，后台每一轮都会重新读。
+配置文件位于 `~/Library/Application Support/Tingji/settings.json`（改完每 3 秒自动热加载）：
 
 | 设置 | 默认 | 说明 |
 |---|---|---|
-| `owner` | `"用户"` | 你的名字，写进给模型的提示词 |
-| `keep_audio_days` | `30` | 有人声的录音留多少天，`0` 表示一直留。文字永远保留 |
-| `event_gap_s` | `300` | 两段话隔开多少秒以上算两件事 |
-| `voice_match` | `0.6` | 声纹相似度到多少算「我」 |
-| `llm_model` / `llm_fast_model` | `deepseek-v4-pro` / `deepseek-v4-flash` | 整理用的模型；一件事里说话不到 8 秒的用快的那个 |
-| `mic_device_uid` | 空 | 指定用哪个麦克风，默认跟系统的默认输入走。设备 UID 用 `/Applications/听记.app/Contents/MacOS/Tingji --probe` 查 |
-| `web_port` | `7788` | 时间线网页的端口 |
+| `owner` | `"用户"` | 声纹主人的称呼 |
+| `keep_audio_days` | `30` | 有人声录音保留天数（`0` = 永久保留，文字永久留） |
+| `bean_raw_keep_days` | `7` | 录音豆同步回来的原始音频保留天数 |
+| `event_gap_s` | `300` | 两段话隔开多少秒以上强制切分为两件事 |
+| `voice_match` | `0.6` | CAM++ 余弦相似度阈值 |
+| `llm_model` / `llm_fast_model` | `deepseek-v4-pro` / `deepseek-v4-flash` | 事件/项目/总结整理模型 |
+| `mic_device_uid` | 空 | 指定麦克风 UID（`--probe` 可查） |
+| `web_port` | `7788` | 本地只读时间线网页端口 |
 
-「今天」按北京时间算，要改时区就改 `tingji/config.py` 里的 `TZ`。
+---
 
-## 数据放在哪
+## 数据位置与边界
 
-全部在 `~/Library/Application Support/Tingji/`：
+所有本地数据均在 `~/Library/Application Support/Tingji/`（`tingji.db`、`audio/`、`bean/`、`settings.json`、`secrets.json`），日志在 `~/Library/Logs/Tingji*.log`。
 
-- `tingji.db`：SQLite，里面是逐句原文、事件、项目、总结、觉察和声纹
-- `audio/`：有人声的录音，按天分目录，每小时人声约 14 MB
-- `settings.json`、`secrets.json`（API key，权限 600）
+当前已知边界：
 
-日志在 `~/Library/Logs/Tingji*.log`。
-
-会离开这台电脑的只有两样：有人声的录音片段，上传到阿里云百炼的临时存储做转写（百炼 48 小时后自动删除）；转写出来的文字，发给 DeepSeek 整理。人声检测和声纹都在本机算，时间线网页只对本机开放。
-
-## 怎么做的
-
-```mermaid
-flowchart LR
-  A["菜单栏录音开关<br/>16 kHz 单声道，一分钟一片"] --> B["人声检测<br/>Silero VAD，本机"]
-  B -->|没人说话| X["删掉"]
-  B -->|有人说话| C["拼成段<br/>Fun-ASR 转写，分说话人"]
-  C --> D["认出「我」<br/>CAM++ 声纹，本机"]
-  D --> E["按话题切成事件<br/>DeepSeek"]
-  E --> F["项目、日总结、觉察<br/>DeepSeek"]
-  E --> G[("SQLite")]
-  F --> G
-  G --> H["时间线网页"]
-  G --> I["MCP，给 Agent 读"]
-```
-
-| 位置 | 是什么 |
-|---|---|
-| `app/` | 菜单栏录音开关（Swift）：录麦克风、电脑出声时暂停、每分钟交一片 |
-| `tingji/worker.py`、`pipeline.py` | 后台，每 3 秒跑一轮：人声检测、拼段、转写、认声纹、切事件、归项目、总结、觉察 |
-| `tingji/asr.py`、`llm.py`、`prompts.py` | Fun-ASR、DeepSeek 和给 DeepSeek 的提示词 |
-| `tingji/audio.py`、`voice.py` | 解码和人声检测、声纹 |
-| `tingji/web.py`、`web/index.html` | 时间线网页 |
-| `tingji/mcp_server.py` | MCP；网页的接口直接复用这里的函数，网页和 Agent 看到的是同一份 |
-| `tingji/cli.py` | 命令行 |
-
-录音开关用 Swift 写，是因为 macOS 的麦克风权限是按 .app 给的，要一个签了名、写明用途的 .app 才能弹出授权。其余都是 Python。
-
-## 费用
-
-Fun-ASR 每小时 ¥0.79，只算有人声的部分。DeepSeek 每件事调一次，每个项目更新一次，每天一次总结，每周一次觉察。
-
-我自己第一天从下午一点多开到半夜：录到 2 小时人声，1100 多句，4 万多字，转写花了不到 2 块钱。
-
-## 还没做
-
-- 通话对方的声音：现在只录麦克风，戴耳机打电话时只录得到自己这边。
-- 多台电脑汇总到一台服务器，给团队一起用。
-- 随口记和标重点：后台已经能处理，菜单栏还没加快捷键。想自己接的话，往数据目录的 `marks.jsonl` 里追加一行 `{"ts": 毫秒时间戳, "kind": "highlight"}`，或者一对 `note_start` / `note_end`。
+- 为了保持菜单栏只有一个总开关的极简形态，未接入系统音频采集，戴耳机开会时只能录到自己这边（外放通话无影响）。
+- 录音豆社区逆向协议基于固件 `04.82` 验证，仅走蓝牙传输（约 2–3 倍速），长录音同步需几十分钟。
+- 目前为纯单机个人版，未接日历校正或团队多端共享。
 
 ## 卸载
 
@@ -197,14 +174,15 @@ Fun-ASR 每小时 ¥0.79，只算有人声的部分。DeepSeek 每件事调一�
 ./uninstall.sh
 ```
 
-会停掉三个后台服务、删掉 `/Applications/听记.app`。录音和文字都还留在数据目录里，不要了再自己删。
+停掉三个 `launchd` 服务并删除 `/Applications/听记.app`，个人数据目录保留不删。
 
 ## 致谢
 
 - OPPO 心力球的产品思路
+- [OpenBean](https://github.com/imraywang/openbean)（`OpenBeanKit` soundcore Work 录音豆蓝牙驱动）
 - [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)、[Silero VAD](https://github.com/snakers4/silero-vad)、[3D-Speaker](https://github.com/modelscope/3D-Speaker)
 - 阿里云百炼 Fun-ASR、DeepSeek
 
 ## License
 
-MIT。作者边淬火，X：[@Biancuihuo](https://x.com/Biancuihuo)
+MIT · 作者边淬火，X：[@Biancuihuo](https://x.com/Biancuihuo)

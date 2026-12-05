@@ -4,6 +4,7 @@
 """
 import json
 import re
+import shutil
 import subprocess
 import time
 from datetime import datetime, timedelta
@@ -12,12 +13,17 @@ from pathlib import Path
 import numpy as np
 
 from . import asr, audio, llm, prompts, voice
-from .config import AUDIO, HOME, MARKS, SPOOL, TZ, settings
+from .config import AUDIO, BEAN_ARCHIVE, BEAN_SPOOL, HOME, MARKS, SPOOL, TZ, settings
 from .db import kv_get, kv_set, now_ms
 
 SR = audio.SR
 LIVE_SOURCES = ("mic", "system")
 GAP_KEEP_S = 0.8  # 段里两句人声之间最多留这么长的静音
+BEAN_PIECE_IDLE_MS = 20_000   # 录音豆整条录音切段：人声停这么久另起一段（和导入备忘录一样）
+BEAN_PIECE_MAX_MS = 600_000   # 一段最多这么多人声
+BEAN_DEDUP_WINDOW_MS = 3000   # 去重时前后各看这么远（豆子的钟每次连上都对过，误差一两秒）
+BEAN_CLOCK_FLOOR_MS = 1794499200000  # 2026-11-13 00:00：豆子的钟这天才第一次对过。早于这天的编号是钟没对过时录的
+                                     # （11-14 同步下来一条标着 08-04 的），没电重置以后也会回到那个日子，时间不可信
 
 
 def log(*a):
@@ -30,6 +36,27 @@ def fmt_time(ms):
 
 def day_of(ms):
     return datetime.fromtimestamp(ms / 1000, TZ).strftime("%Y-%m-%d")
+
+
+def overlap(t, ref):
+    """t 里的字（相邻两字一组）有多大比例也出现在 ref 里；先去掉标点"""
+    t, ref = re.sub(r"\W", "", t), re.sub(r"\W", "", ref)
+    if not t or not ref:
+        return 0.0
+    if len(t) == 1:
+        return 1.0 if t in ref else 0.0
+    g = {t[i:i + 2] for i in range(len(t) - 1)}
+    r = {ref[i:i + 2] for i in range(len(ref) - 1)}
+    return len(g & r) / len(g)
+
+
+def abs_to_off(tm, abs_ms):
+    """绝对毫秒 → 段内偏移毫秒（timemap 每项 [段内偏移, 绝对毫秒, 时长]）"""
+    o = 0
+    for a, b, d in tm:
+        if b <= abs_ms:
+            o = a + min(abs_ms - b, d)
+    return o
 
 
 def notify(title, text):
@@ -87,6 +114,7 @@ class Pipeline:
         self.con = con
         self.cfg = settings()
         self.asm = {}
+        self.bean_fail = {}  # 录音豆的录音导入失败次数（数据库锁住、磁盘满这类一时的错，先别挪走）
         if worker:  # 只有后台进程能动分片表；命令行只读写自己的段
             self._recover()
 
@@ -125,7 +153,10 @@ class Pipeline:
                     f.unlink(missing_ok=True)
                     continue
                 dur_ms = int(len(samples) / SR * 1000)
-                segs = audio.speech_segments(samples)
+                # 重启后重读分片：一片里前几句可能已经收进段了（后面几句当时还在手上攒着，所以分片没删），收过的别再收一遍。
+                # 以前重启会把这几句再转写一次，11-13 22:05 出过一次（#5188／#5189）
+                floor = self.con.execute("SELECT MAX(end_ms) FROM pieces WHERE source=?", (source,)).fetchone()[0] or 0
+                segs = [(a, b) for a, b in audio.speech_segments(samples) if start_ms + int(a * 1000) >= floor]
                 asm = self.a(source)
                 for sa, sb in segs:
                     abs_a = start_ms + int(sa * 1000)
@@ -149,10 +180,10 @@ class Pipeline:
                 self.close_piece(source)
         return done
 
-    def close_piece(self, source, kind="stream"):
+    def close_piece(self, source, kind="stream", commit=True):
         asm = self.a(source)
         if not asm.open:
-            return
+            return None
         samples, tm = asm.build()
         start, end = tm[0][1], asm.last_end
         day_dir = AUDIO / day_of(start)
@@ -165,9 +196,11 @@ class Pipeline:
         for f in asm.chunks:
             Path(f).unlink(missing_ok=True)
             self.con.execute("UPDATE chunks SET status='done' WHERE path=?", (str(f),))
-        self.con.commit()
+        if commit:
+            self.con.commit()
         log(f"段 #{cur.lastrowid} {source} {fmt_time(start)}–{fmt_time(end)} 人声 {asm.speech_ms / 1000:.0f}s")
         asm.reset()
+        return cur.lastrowid
 
     # ------------------------------------------------------------ 转写
     def submit_asr(self):
@@ -199,6 +232,8 @@ class Pipeline:
             self.store_sentences(p, sents)
             self.con.execute("UPDATE pieces SET status='done', done=? WHERE id=?", (now_ms(), p["id"]))
             self.con.commit()
+            if p["source"] in ("mic", "bean"):
+                self.dedup_bean(p["start_ms"], p["end_ms"])
             n += 1
         return n
 
@@ -266,6 +301,159 @@ class Pipeline:
                 n += 1
         self.con.commit()
         return n
+
+    # ------------------------------------------------------------ 录音豆
+    def ingest_bean(self):
+        """录音豆同步下来的整条录音（录音器写 spool/bean/<开始毫秒>.ogg）：按真实时间切出人声段送转写，
+        原件挪到 bean/ 留几天。豆子上那条录音器核对过已经删了，这是唯一一份原件，所以导入失败也不删，挪到 bad/"""
+        if not BEAN_SPOOL.exists():
+            return 0
+        for t in BEAN_SPOOL.glob("*.f32"):  # 上次导入到一半退出留下的临时文件
+            t.unlink(missing_ok=True)
+        n = 0
+        for f in sorted(BEAN_SPOOL.glob("*.ogg"), key=lambda p: int(p.stem) if p.stem.isdigit() else 0):
+            if not f.stem.isdigit():
+                continue
+            key = f"bean:{f.stem}"
+            start = int(f.stem)
+            if kv_get(self.con, key) is None and not BEAN_CLOCK_FLOOR_MS <= start <= now_ms() + 86400_000:
+                bad = BEAN_SPOOL / "bad"
+                bad.mkdir(exist_ok=True)
+                shutil.move(str(f), str(bad / f.name))
+                log(f"录音豆的录音标着 {day_of(start)} {fmt_time(start)}，录的时候豆子的钟不对（没对过，或者没电重置过），"
+                    "放进时间线会落到错的日子，挪到 spool/bean/bad/（原件，没删）", f.name)
+                continue
+            if kv_get(self.con, key) is None:
+                try:
+                    info = self._bean_import(f)
+                except Exception as e:
+                    self.con.rollback()
+                    self.a("bean").reset()
+                    tries = self.bean_fail.get(f.name, 0) + 1
+                    self.bean_fail[f.name] = tries
+                    if tries < 3:
+                        log(f"录音豆的录音导入失败（第 {tries} 次，下一轮再试）", f.name, repr(e)[:300])
+                        continue
+                    bad = BEAN_SPOOL / "bad"
+                    bad.mkdir(exist_ok=True)
+                    shutil.move(str(f), str(bad / f.name))
+                    log("录音豆的录音连着 3 次导入失败，挪到 spool/bean/bad/ 等人看（原件，没删）", f.name, repr(e)[:300])
+                    continue
+                kv_set(self.con, key, info)
+                self.con.commit()
+            BEAN_ARCHIVE.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(f), str(BEAN_ARCHIVE / f.name))
+            n += 1
+        return n
+
+    def _bean_import(self, f):
+        """整条解到临时文件（memmap 读，几小时的录音也不占内存）→ 人声检测 → 按人声停顿拼段，段不提交，最后和导入记录一起提交"""
+        start_ms = int(f.stem)
+        tmp = f.with_suffix(".f32")
+        segs, pieces, total_s, speech_s = [], [], 0.0, 0.0
+        try:
+            audio.decode_to_file(f, tmp)
+            count = tmp.stat().st_size // 4
+            total_s = count / SR
+            if count:
+                samples = np.memmap(tmp, dtype=np.float32, mode="r", shape=(count,))
+                segs = audio.speech_segments(samples, buffer_s=120)
+                asm = self.a("bean")
+                asm.reset()
+                for x, y in segs:
+                    abs_a = start_ms + int(x * 1000)
+                    if asm.open and (abs_a - asm.last_end > BEAN_PIECE_IDLE_MS or asm.speech_ms >= BEAN_PIECE_MAX_MS):
+                        pieces.append(self.close_piece("bean", kind="bean", commit=False))
+                    asm.add(abs_a, np.array(samples[int(x * SR):int(y * SR)], dtype=np.float32))
+                    speech_s += y - x
+                if asm.open:
+                    pieces.append(self.close_piece("bean", kind="bean", commit=False))
+                del samples
+        finally:
+            tmp.unlink(missing_ok=True)
+        if segs:
+            self.reopen_events(start_ms + int(segs[0][0] * 1000), start_ms + int(segs[-1][1] * 1000))
+        log(f"录音豆 {day_of(start_ms)} {fmt_time(start_ms)} 起 {total_s / 60:.1f} 分钟，人声 {speech_s / 60:.1f} 分钟，切成 {len(pieces)} 段送转写")
+        return {"seconds": round(total_s, 2), "speech_s": round(speech_s, 1), "pieces": pieces, "imported": now_ms()}
+
+    def reopen_events(self, a, b):
+        """晚到的录音（豆子）落在已经整理过的时间里：前后 event_gap 以内的事件拆开、句子放回去，
+        等这段录音转写完，build_events 把新旧句子一起重新整理（watermark 会停在还没转写完的段上，不会抢先整理）。
+        那几天已经写过日总结的，记下来，事件重整完再重写总结（maybe_redigest）"""
+        gap = self.cfg["event_gap_s"] * 1000
+        evs = self.con.execute("SELECT id, start_ms, end_ms FROM events WHERE end_ms>=? AND start_ms<=?", (a - gap, b + gap)).fetchall()
+        for e in evs:
+            self.con.execute("UPDATE sentences SET event_id=NULL WHERE event_id=?", (e["id"],))
+            self.con.execute("UPDATE marks SET event_id=NULL WHERE event_id=?", (e["id"],))
+            self.con.execute("DELETE FROM events WHERE id=?", (e["id"],))
+        lo = min([a] + [e["start_ms"] for e in evs])
+        hi = max([b] + [e["end_ms"] for e in evs])
+        d, last = day_of(lo), day_of(hi)
+        while d <= last:  # 这几天的总结交给 maybe_redigest：豆子这段整理完再写（写过的重写，没写过的补上）
+            old = kv_get(self.con, f"redigest:{d}") or {}
+            kv_set(self.con, f"redigest:{d}", {"until": max(hi + gap, old.get("until", 0)), "tries": 0})
+            d = (datetime.strptime(d, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+        if evs:
+            log(f"录音豆的录音落在 {day_of(lo)} {fmt_time(lo)}–{fmt_time(hi)}：拆开 {len(evs)} 件事，转写完和新来的话一起重新整理")
+        return len(evs)
+
+    def dedup_bean(self, a, b):
+        """戴着豆子在电脑旁边说话，电脑麦克风和豆子会录到同一句（11-13 出现过）。同一时间（前后 3 秒）豆子录到的话里
+        已经有的，删掉麦克风那句、留豆子的：豆子贴着嘴录，更清楚，「我」也认得准。豆子没录到的麦克风句子保留。
+        豆子的句子或者麦克风的句子转写完都会调一次（谁晚到都能去掉）"""
+        w = BEAN_DEDUP_WINDOW_MS
+        beans = self.con.execute("SELECT start_ms, end_ms, text FROM sentences WHERE source='bean' AND end_ms>=? AND start_ms<=? ORDER BY start_ms",
+                                 (a - w, b + w)).fetchall()
+        if not beans:
+            return 0
+        mics = self.con.execute("SELECT id, start_ms, end_ms, text FROM sentences WHERE source='mic' AND note_id IS NULL AND end_ms>=? AND start_ms<=? ORDER BY start_ms",
+                                (a - w, b + w)).fetchall()
+        notes = self.con.execute("SELECT start_ms, COALESCE(end_ms, ?) e FROM notes WHERE status IN ('recording','waiting')", (now_ms(),)).fetchall()
+        drop = []
+        for m in mics:
+            if any(n["start_ms"] - 500 <= m["start_ms"] <= n["e"] + 1500 for n in notes):
+                continue  # 还在等着归进随口记的句子，handle_notes 要用
+            near = "".join(x["text"] for x in beans if x["end_ms"] >= m["start_ms"] - w and x["start_ms"] <= m["end_ms"] + w)
+            if near and overlap(m["text"], near) > 0.5:
+                drop.append(m)
+        for m in drop:
+            self.con.execute("DELETE FROM sentences WHERE id=?", (m["id"],))
+        if drop:
+            self.con.commit()
+            log(f"去重：{fmt_time(drop[0]['start_ms'])}–{fmt_time(drop[-1]['end_ms'])} 删掉 {len(drop)} 句豆子也录到了的麦克风句子")
+        return len(drop)
+
+    def maybe_redigest(self):
+        """豆子的录音晚到的日子（reopen_events 记下的 redigest:<日>），这一天的总结归这里管，maybe_digest 不碰：
+        受影响的那段转写完、重新整理成事件以后再写（写过的重写，整天在外面、没写过的补上）；当天的要等 23:30 以后。
+        写失败标记留着下一轮再试，最多 3 次"""
+        now = datetime.now(TZ)
+        today = now.strftime("%Y-%m-%d")
+        for r in self.con.execute("SELECT k, v FROM kv WHERE k LIKE 'redigest:%'").fetchall():
+            d = r["k"].split(":", 1)[1]
+            v = json.loads(r["v"]) or {}
+            if d > today or (d == today and (now.hour, now.minute) < (23, 30)):
+                continue
+            a = int(datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=TZ).timestamp() * 1000)
+            hi = min(a + 86400_000, v.get("until") or a + 86400_000)
+            if self.con.execute("SELECT 1 FROM pieces WHERE status IN ('encoded','retry','asr') AND start_ms>=? AND start_ms<?", (a, hi)).fetchone():
+                continue
+            if self.con.execute("SELECT 1 FROM sentences WHERE event_id IS NULL AND note_id IS NULL AND start_ms>=? AND start_ms<?", (a, hi)).fetchone():
+                continue
+            try:
+                out = self.digest(d)
+                self.con.execute("DELETE FROM kv WHERE k=?", (r["k"],))
+                self.con.commit()
+                log("豆子的录音整理完了，" + ("写好日总结" if out else "这天没有可总结的"), d)
+            except Exception as e:
+                v["tries"] = v.get("tries", 0) + 1
+                if v["tries"] >= 3:
+                    self.con.execute("DELETE FROM kv WHERE k=?", (r["k"],))
+                    log("日总结连着 3 次没写成，放弃（可以手动 cli digest --day）", d, e)
+                else:
+                    kv_set(self.con, r["k"], v)
+                    log("日总结没写成，下一轮再试", d, e)
+                self.con.commit()
 
     # ------------------------------------------------------------ 处理进度
     def watermark(self):
@@ -431,9 +619,11 @@ class Pipeline:
             clusters.append(cur)
         made = 0
         flush = kv_get(self.con, "flush_before") or 0  # 命令行 flush：这个时间点前的话不等 5 分钟，马上整理
+        # 但后面 5 分钟内还有段在转写（比如豆子的长录音一段段转），说明话还没完，flush 也不抢先整理
+        pending = self.con.execute("SELECT MIN(start_ms) FROM pieces WHERE status IN ('encoded','retry','asr')").fetchone()[0]
         for c in clusters:
             end = max(x["end_ms"] for x in c)
-            if end + gap > w and end > flush:  # 这件事可能还没说完
+            if end + gap > w and (end > flush or (pending is not None and pending <= end + gap)):  # 这件事可能还没说完
                 continue
             for part in self._split_budget(c):
                 self.finalize_event(part)
@@ -599,6 +789,8 @@ class Pipeline:
         if now.hour == 23 and now.minute >= 30:
             days.append(now.strftime("%Y-%m-%d"))
         for d in days:
+            if kv_get(self.con, f"redigest:{d}") is not None:
+                continue  # 有豆子的录音晚到，这天的总结等 maybe_redigest 在整理完以后写
             if not self.con.execute("SELECT 1 FROM digests WHERE day=?", (d,)).fetchone():
                 if kv_get(self.con, f"digest_tried:{d}") and d != now.strftime("%Y-%m-%d"):
                     continue
@@ -608,6 +800,7 @@ class Pipeline:
                     self.digest(d)
                 except Exception as e:
                     log("日总结失败", d, e)
+        self.maybe_redigest()
 
     def insights(self, days=7):
         since = now_ms() - days * 86400_000
@@ -640,6 +833,12 @@ class Pipeline:
                 log("觉察失败", e)
 
     def cleanup(self):
+        keep = self.cfg.get("bean_raw_keep_days") or 0
+        if keep and BEAN_ARCHIVE.exists():  # 录音豆整条原件：按同步下来的时间算
+            cutoff = time.time() - keep * 86400
+            for f in BEAN_ARCHIVE.glob("*.ogg"):
+                if f.stat().st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
         days = self.cfg["keep_audio_days"]
         if not days:
             return
@@ -655,6 +854,7 @@ class Pipeline:
         self.cfg = settings()
         self.ingest_marks()
         self.ingest_chunks()
+        self.ingest_bean()
         self.handle_notes()
         self.submit_asr()
         self.poll_asr()

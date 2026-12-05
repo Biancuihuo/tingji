@@ -6,6 +6,8 @@ from pathlib import Path
 
 HOME = Path(os.environ.get("TINGJI_HOME", Path.home() / "Library/Application Support/Tingji"))
 SPOOL = HOME / "spool"          # 录音器写的一分钟分片：spool/<来源>/<开始毫秒>.m4a
+BEAN_SPOOL = SPOOL / "bean"     # 录音豆同步下来的整条录音：spool/bean/<开始毫秒>.ogg（录音器拉下来、核对过才放进来）
+BEAN_ARCHIVE = HOME / "bean"    # 后台导入完挪到这里，原件留 bean_raw_keep_days 天（豆子上的已经删了）
 AUDIO = HOME / "audio"          # 有人声的片段（送去转写的那份），按天分目录
 MODELS = HOME / "models"
 DB_PATH = HOME / "tingji.db"
@@ -26,6 +28,7 @@ DEFAULTS = {
     "llm_model": "deepseek-v4-pro",
     "llm_fast_model": "deepseek-v4-flash",
     "keep_audio_days": 30,        # 有人声的录音留多少天；0 = 一直留
+    "bean_raw_keep_days": 7,      # 录音豆整条原始录音留多少天（出问题能重新导入）；0 = 一直留
     "web_port": 7788,
 }
 

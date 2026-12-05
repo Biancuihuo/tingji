@@ -53,6 +53,7 @@ nav button.act{color:var(--ink);border-color:var(--accent);font-weight:600}
 .ln .lt:hover{color:var(--accent)}
 .sp{font-weight:600;margin-right:4px}
 .sp.me{color:var(--me)} .sp.far{color:var(--far)} .sp.oth{color:var(--other)}
+.src{font-size:11px;line-height:1;padding:2px 4px;margin-right:6px;border-radius:4px;border:1px solid var(--line);color:var(--muted);vertical-align:1px}
 .note{border-style:dashed}
 .note .q{font-weight:600}
 .note .ans{margin-top:6px;padding:8px 10px;border-radius:8px;background:var(--chip);font-size:14px}
@@ -147,7 +148,7 @@ async function toggleEv(el){
   const e = await api(`/api/event?id=${el.dataset.id}`);
   more.innerHTML = `<div class="sec">${list("要点", e.points)}${list("待办", e.todos, todo)}${list("决定", e.decisions)}${list("标了重点的话", e.highlights)}${list("值得记住", e.memories)}
     ${e.people && e.people.length ? `<h4>人</h4>${esc(e.people.join("、"))}` : ""}${e.project_id ? `<h4>项目</h4><a href="#" data-p="${e.project_id}">查看项目</a>` : ""}</div>
-    <div class="lines">${e.lines.map(l => `<div class="ln"><span class="lt" ${l.piece ? `data-piece="${l.piece}" data-off="${l.offset}" title="点一下从这句开始听"` : ""}>${l.t}${l.piece ? " ▸" : ""}</span><span><span class="sp ${spCls(l.speaker)}">${esc(l.speaker)}</span>${esc(l.text)}</span></div>`).join("")}</div>`;
+    <div class="lines">${e.lines.map(l => `<div class="ln"><span class="lt" ${l.piece ? `data-piece="${l.piece}" data-off="${l.offset}" title="点一下从这句开始听"` : ""}>${l.t}${l.piece ? " ▸" : ""}</span><span>${l.source === "bean" ? `<span class="src" title="录音豆录的">豆</span>` : ""}<span class="sp ${spCls(l.speaker)}">${esc(l.speaker)}</span>${esc(l.text)}</span></div>`).join("")}</div>`;
   more.querySelectorAll("[data-piece]").forEach(x => x.onclick = () => play(x.dataset.piece, +x.dataset.off));
   const pl = more.querySelector("[data-p]"); if(pl) pl.onclick = ev => { ev.preventDefault(); openProject(pl.dataset.p); };
 }

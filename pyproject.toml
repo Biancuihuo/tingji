@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tingji"
-version = "0.1.0"
+version = "0.2.0"
 description = "听记：Mac 上的全天录音助理，把谈话整理成事件、待办和项目，自带 MCP 给 Agent 读"
 readme = "README.md"
 license = "MIT"

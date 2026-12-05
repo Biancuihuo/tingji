@@ -76,7 +76,7 @@ _ro_lock = threading.Lock()
 
 def ro():
     """只读连接，MCP 和网页用。整个进程共用一个：以前每次查询新开一个、用完不关，
-    网页服务开到 250 个左右就撞上打开文件上限（时间线报 Too many open files）"""
+    网页服务开到 250 个左右就撞上打开文件上限（10-25 时间线报 Too many open files）"""
     global _ro
     with _ro_lock:
         if _ro is None:

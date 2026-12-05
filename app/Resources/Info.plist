@@ -6,27 +6,29 @@
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
 	<string>听记</string>
-	<key>CFBundleName</key>
-	<string>听记</string>
 	<key>CFBundleExecutable</key>
 	<string>Tingji</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.biancuihuo.tingji</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>听记</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1</string>
+	<string>0.2</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>听记记录这台电脑旁边的谈话，转成文字，按事情整理成摘要。电脑在放声音时自动暂停。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>听记连接你的录音豆（soundcore Work），把它在外面录的音同步到这台电脑，整理进时间线。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>听记记录这台电脑旁边的谈话，转成文字，按事情整理成摘要。</string>
 </dict>
 </plist>

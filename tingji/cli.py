@@ -1,8 +1,8 @@
-"""命令行：tingji <命令>（或 python -m tingji.cli <命令>）
+"""命令行：python -m tingji.cli <命令>
   status                      录音器和后台的状态、今天记了什么
   events [--day 2026-10-25]   某天的全时记
-  pieces [--limit 20]         最近录下的段：编号、时间、人声多长、第一句话（挑一段只有自己在说的去 enroll）
-  enroll --file X | --piece N  给「我」加一个声纹样本（一段只有本人在说的录音；或已经录下的第 N 段）
+  enroll --file X | --piece N [--speaker K]  给「我」加一个声纹样本（一段只有本人在说的录音；或已经录下的第 N 段，
+                              加 --speaker 只取那段里第 K 号说话人的话，比如豆子录的一段里本人那个人）
   relabel                     加了声纹样本以后，把已有的句子重新认一遍「我／其他人」
   flush                       不等停够 5 分钟，现在就把已经转写的话整理成事件（后台下一轮做）
   redo --day D                删掉某天的事件重新整理（改了提示词以后用）
@@ -19,7 +19,8 @@ from pathlib import Path
 from . import audio, voice
 from .config import HOME, STATUS, TZ
 from .db import connect, kv_get, now_ms
-from .pipeline import Pipeline, day_of, fmt_time
+from .bean import describe
+from .pipeline import Pipeline, abs_to_off, day_of, fmt_time
 
 MEMOS = Path.home() / "Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings"
 
@@ -32,6 +33,12 @@ def cmd_status(con, a):
                  else f"电脑在放声音，暂停（{', '.join(st.get('paused_for_media') or [])}）" if st.get("paused_for_media")
                  else st["mic"].get("error") or "麦克风没开")
         print(f"录音器：{'在线' if age < 15 else f'{age:.0f} 秒没更新（可能没在运行）'}，{state}，{st['mic']['device']}")
+        if st.get("bean"):
+            print("录音豆：" + describe(st["bean"]))
+        from .config import BEAN_SPOOL
+        bad = sorted((BEAN_SPOOL / "bad").glob("*.ogg")) if (BEAN_SPOOL / "bad").exists() else []
+        if bad:
+            print(f"  ⚠ spool/bean/bad/ 里有 {len(bad)} 条没进时间线的录音豆录音（导入失败或录的时候豆子的钟不对，原件没删，原因看 worker 日志）：{', '.join(f.name for f in bad[:5])}")
     else:
         print("录音器：没有状态文件（没启动过）")
     hb = kv_get(con, "worker_heartbeat")
@@ -56,20 +63,26 @@ def cmd_events(con, a):
         print(f"  随口记 {fmt_time(n['start_ms'])} [{n['intent'] or n['status']}] {n['text'] or ''} {('→ ' + n['answer']) if n['answer'] else ''}")
 
 
-def cmd_pieces(con, a):
-    for p in con.execute("SELECT * FROM pieces ORDER BY id DESC LIMIT ?", (a.limit,)):
-        first = con.execute("SELECT speaker, text FROM sentences WHERE piece_id=? ORDER BY start_ms LIMIT 1", (p["id"],)).fetchone()
-        said = f"{first['speaker']}：{first['text'][:30]}" if first else ""
-        print(f"  #{p['id']} {day_of(p['start_ms'])} {fmt_time(p['start_ms'])} 人声 {p['speech_ms'] / 1000:.0f}s [{p['status']}] {said}")
-
-
 def cmd_enroll(con, a):
-    if a.piece:
-        a.file = con.execute("SELECT audio_path FROM pieces WHERE id=?", (a.piece,)).fetchone()[0]
-    s = audio.decode(a.file)
-    segs = audio.speech_segments(s)
     import numpy as np
-    sp = np.concatenate([s[int(x * 16000):int(y * 16000)] for x, y in segs]) if segs else s
+    p = None
+    if a.piece:
+        p = con.execute("SELECT * FROM pieces WHERE id=?", (a.piece,)).fetchone()
+        a.file = p["audio_path"]
+    s = audio.decode(a.file)
+    if p is not None and a.speaker is not None:
+        # 只取这段里某个说话人的句子（Fun-ASR 分出来的编号，见 sentences.spk_local）
+        tm = json.loads(p["timemap"])
+        rows = con.execute("SELECT start_ms, end_ms FROM sentences WHERE piece_id=? AND spk_local=? ORDER BY start_ms",
+                           (a.piece, a.speaker)).fetchall()
+        parts = [s[abs_to_off(tm, r["start_ms"]) * 16:abs_to_off(tm, r["end_ms"]) * 16] for r in rows]
+        sp = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+        if len(sp) < 16000 * 3:
+            print(f"第 {a.piece} 段里 {a.speaker} 号说话人的话不到 3 秒，不够做声纹")
+            return
+    else:
+        segs = audio.speech_segments(s)
+        sp = np.concatenate([s[int(x * 16000):int(y * 16000)] for x, y in segs]) if segs else s
     n = voice.enroll(con, "我", sp)
     print(f"「我」现在有 {n} 个声纹样本，这次用了 {len(sp) / 16000:.0f} 秒人声。跑 relabel 把旧句子重新认一遍。")
 
@@ -153,11 +166,10 @@ def main():
     for name in ("status", "events", "digest"):
         s = sub.add_parser(name)
         s.add_argument("--day")
-    s = sub.add_parser("pieces")
-    s.add_argument("--limit", type=int, default=20)
     s = sub.add_parser("enroll")
     s.add_argument("--file")
     s.add_argument("--piece", type=int)
+    s.add_argument("--speaker", type=int, help="只取 --piece 那段里这个编号的说话人")
     sub.add_parser("relabel")
     sub.add_parser("flush")
     s = sub.add_parser("redo")
@@ -171,7 +183,7 @@ def main():
     s.add_argument("--days", type=int, default=7)
     a = ap.parse_args()
     con = connect()
-    {"status": cmd_status, "events": cmd_events, "pieces": cmd_pieces, "enroll": cmd_enroll, "import-memos": cmd_import_memos,
+    {"status": cmd_status, "events": cmd_events, "enroll": cmd_enroll, "import-memos": cmd_import_memos,
      "digest": cmd_digest, "insights": cmd_insights, "relabel": cmd_relabel, "flush": cmd_flush, "redo": cmd_redo}[a.cmd](con, a)
 
 

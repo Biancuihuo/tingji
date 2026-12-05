@@ -1,6 +1,4 @@
 """解码、人声检测（Silero VAD）、编码。全部 16 kHz 单声道 float32。"""
-import os
-import shutil
 import subprocess
 
 import numpy as np
@@ -8,9 +6,7 @@ import numpy as np
 from .config import MODELS, settings
 
 SR = 16000
-# launchd 里没有 Homebrew 的 PATH，所以 which 找不到时再看两个常见位置
-FFMPEG = (os.environ.get("TINGJI_FFMPEG") or shutil.which("ffmpeg")
-          or next((p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.path.exists(p)), "ffmpeg"))
+FFMPEG = "/opt/homebrew/bin/ffmpeg"
 _vad_cfg = None
 
 
@@ -25,14 +21,21 @@ def decode(path, start_s=None, dur_s=None):
     return np.frombuffer(out, dtype=np.float32).copy()
 
 
+def decode_to_file(path, out):
+    """整条解成 16 kHz 单声道 float32 裸数据写进文件。长录音（录音豆）用 np.memmap 读，不一次占内存"""
+    subprocess.run([FFMPEG, "-nostdin", "-loglevel", "error", "-y", "-i", str(path), "-ac", "1", "-ar", str(SR), "-f", "f32le", str(out)],
+                   capture_output=True, check=True)
+
+
 def encode_mp3(samples, path):
     pcm = np.clip(samples, -1, 1).astype(np.float32).tobytes()
     subprocess.run([FFMPEG, "-nostdin", "-loglevel", "error", "-y", "-f", "f32le", "-ar", str(SR), "-ac", "1", "-i", "-",
                     "-b:a", "32k", str(path)], input=pcm, check=True)
 
 
-def speech_segments(samples, pad_s=0.3):
-    """返回 [(开始秒, 结束秒)]，前后各留 pad_s 秒，重叠的合并"""
+def speech_segments(samples, pad_s=0.3, buffer_s=None):
+    """返回 [(开始秒, 结束秒)]，前后各留 pad_s 秒，重叠的合并。
+    buffer_s：检测器缓冲多少秒；默认整段那么长，几小时的录音要给个上限（一句最长 30 秒，120 秒够用）"""
     import sherpa_onnx
     global _vad_cfg
     if _vad_cfg is None:
@@ -44,7 +47,7 @@ def speech_segments(samples, pad_s=0.3):
         c.silero_vad.max_speech_duration = 30
         c.sample_rate = SR
         _vad_cfg = c
-    vad = sherpa_onnx.VoiceActivityDetector(_vad_cfg, buffer_size_in_seconds=max(30, len(samples) / SR + 5))
+    vad = sherpa_onnx.VoiceActivityDetector(_vad_cfg, buffer_size_in_seconds=buffer_s or max(30, len(samples) / SR + 5))
     win = _vad_cfg.silero_vad.window_size
     segs = []
 
